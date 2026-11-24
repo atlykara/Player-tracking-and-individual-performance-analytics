@@ -1144,3 +1144,56 @@ Things to see in the video:
   camera side, so the same pixel jitter is a larger distance in metres
   there.
 - The grid is approximate, like every position derived from it.
+
+---
+
+## 2026-11-25 — Validation against the reference
+
+**Goal:** one command that reports how accurate the current settings are.
+It measures only: no setting, table or parameter is changed.
+
+### Command
+
+```
+python src/movement.py validate
+```
+
+It reads `outputs/movement/118575_gt/movement.csv` and
+`outputs/validation/118575/id_map.csv` as they are (run
+`python src/movement.py` first) and compares them with the reference of the
+dataset: clip frame `j` = reference frame `6252 + j` (`reference_offset`).
+Settings of the table: `smooth_frames: 5`, `speed_window_s: 1`.
+
+- Position error: distance between (`x_m`, `y_m`) and the reference position
+  of the matched player, all 66,000 rows.
+- Speed error: `speed_mps` against the reference speed, both averaged in 1 s
+  bins per track (2640 bins). Bias = ours minus reference.
+- Distance: sum of `dist_m` (speed x time) against the reference speed x
+  time over the same frames, summed over the 22 tracks.
+
+### Overall
+
+| Measure | Value |
+|---|---|
+| Position error, mean / median (m) | 1.53 / 1.36 |
+| Speed, mean absolute error (m/s) | 0.191 |
+| Speed, bias (m/s) | -0.030 |
+| Distance covered, all tracks: ours / reference (m) | 5794 / 5873 |
+| Distance difference (%) | -1.4 |
+
+Per track the mean position error is 0.84 to 2.65 m, the speed error 0.107
+to 0.275 m/s and the distance difference -4.0 to +1.8 %; the table is in the
+report.
+
+Limits: the reference positions lie on a 1.05 x 0.68 m grid; the alignment
+between the clip and the reference is accurate to a few frames; everything
+is measured on one 2-minute clip. All values are approximate.
+
+### Outputs
+
+In `outputs/validation/118575/` (not versioned):
+
+- `validation_report.md`: the overall table, the per-track table and the
+  limits.
+- `speed_scatter.png`: our speed against the reference speed, one dot per
+  1 s bin, with the diagonal drawn.

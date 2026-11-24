@@ -14,6 +14,8 @@ values are approximate (see the calibration fit report).
     python src/movement.py params    first choose smooth_frames and speed_window_s
                                      against the reference of the dataset and
                                      write them to config/field_config.yaml
+    python src/movement.py validate  only report how close the existing movement
+                                     table is to the reference; changes nothing
 
 The reference positions and speeds of the dataset are used only to check our
 values and to choose the two parameters, never to produce a position or speed.
@@ -231,7 +233,7 @@ def reference_for_tracks(df):
     total distance is smallest (Hungarian matching), and each match is a vote.
     """
     frames, ids, data = load_reference()
-    first_row = load_field_config()["reference_offset"] - int(frames[0])
+    first_row = reference_first_row(frames)
     tracks = np.sort(df["track_id"].unique())
     votes = np.zeros((len(tracks), len(ids)), int)
     for frame, group in df[df["frame"] % VOTE_STEP == 0].groupby("frame"):
@@ -247,8 +249,19 @@ def reference_for_tracks(df):
     id_map.to_csv(Path(VALIDATION_DIR) / "id_map.csv", index=False)
     if (id_map["vote_share"] < MIN_VOTE_SHARE).any() or id_map["player_id"].duplicated().any():
         print("Warning: the track -> player table is not clear, see id_map.csv")
-    rows = data[first_row + df["frame"].to_numpy(), player[np.searchsorted(tracks, df["track_id"].to_numpy())]]
-    return rows.astype(float), id_map
+    return reference_rows(df, id_map), id_map
+
+
+def reference_first_row(frames):
+    """Row of the reference arrays that belongs to clip frame 0 (reference_offset in the config)."""
+    return load_field_config()["reference_offset"] - int(frames[0])
+
+
+def reference_rows(df, id_map):
+    """Reference (x_m, y_m, speed) of the matched player for every row of df (id_map: track_id -> player_id)."""
+    frames, ids, data = load_reference()
+    player = id_map.set_index("track_id")["player_id"].loc[df["track_id"]].to_numpy()
+    return data[reference_first_row(frames) + df["frame"].to_numpy(), np.searchsorted(ids, player)].astype(float)
 
 
 def add_metric_speed(df, fps, smooth_frames, speed_window_s):
@@ -294,23 +307,33 @@ def add_metric_speed(df, fps, smooth_frames, speed_window_s):
     return df
 
 
-def speed_scores(df, reference, fps):
-    """Compare speed_mps and dist_m of df with the reference rows; return a dict of scores.
+def speed_bins(df, reference, fps):
+    """Our speed and the reference speed averaged in 1 s bins: one row per (track, second).
 
-    Both speed series are averaged in 1 s bins per track (a bin needs more than
-    half of its frames), so a small time shift between the two does not count.
+    A bin needs more than half of its frames. Averaging over a second means
+    that a small time shift between the two series does not count as an error.
     """
     table = pd.DataFrame({"track": df["track_id"], "second": (df["frame"] // round(fps)).to_numpy(),
                           "ours": df["speed_mps"].to_numpy(), "ref": reference[:, 2]})
     table = table[table["ours"].notna() & table["ref"].notna()]
     bins = table.groupby(["track", "second"]).agg(ours=("ours", "mean"), ref=("ref", "mean"), n=("ours", "size"))
-    bins = bins[bins["n"] > fps / 2]
+    return bins[bins["n"] > fps / 2]
+
+
+def distance_per_track(df, reference, fps):
+    """Distance per track in metres: sum of dist_m (ours) and reference speed x time (ref), over the same frames."""
     steps = df["dist_m"].notna().to_numpy() & ~np.isnan(reference[:, 2])
     ours_m = df["dist_m"].where(steps, 0).groupby(df["track_id"]).sum()
     ref_m = pd.Series(np.where(steps, reference[:, 2], 0) / fps).groupby(df["track_id"].to_numpy()).sum()
+    return pd.DataFrame({"ours": ours_m, "ref": ref_m})
+
+
+def speed_scores(df, reference, fps):
+    """Compare speed_mps and dist_m of df with the reference rows; return a dict of scores."""
+    bins, dist = speed_bins(df, reference, fps), distance_per_track(df, reference, fps)
     scores = {"mae": float((bins["ours"] - bins["ref"]).abs().mean()), "bias": float((bins["ours"] - bins["ref"]).mean()),
               "corr": float(np.corrcoef(bins["ours"], bins["ref"])[0, 1]), "bins": len(bins),
-              "dist_diff_pct": float(((ours_m - ref_m).abs() / ref_m).mean() * 100)}
+              "dist_diff_pct": float(((dist["ours"] - dist["ref"]).abs() / dist["ref"]).mean() * 100)}
     for name in ("ours", "ref"):
         scores.update({f"p95_{name}": float(bins[name].quantile(0.95)), f"p99_{name}": float(bins[name].quantile(0.99)),
                        f"max_{name}": float(bins[name].max())})
@@ -389,6 +412,18 @@ def write_speed_summary(df, out_csv):
     return summary
 
 
+def style_chart_axes(ax):
+    """Light surface, faint grid behind the data, no top and right frame: the look of every speed chart."""
+    ax.set_facecolor(CHART_SURFACE)
+    ax.grid(True, color=CHART_GRID, linewidth=0.8)
+    ax.set_axisbelow(True)
+    ax.tick_params(colors=CHART_MUTED, labelsize=9)
+    for side in ("top", "right"):
+        ax.spines[side].set_visible(False)
+    for side in ("left", "bottom"):
+        ax.spines[side].set_color(CHART_GRID)
+
+
 def save_speed_figure(df, reference, settings_text, path):
     """(a) speed distribution, ours and reference; (b) the track with the fastest reference moment over time."""
     import matplotlib
@@ -397,14 +432,7 @@ def save_speed_figure(df, reference, settings_text, path):
 
     fig, (left, right) = plt.subplots(1, 2, figsize=(14, 5), facecolor=CHART_SURFACE, width_ratios=[1, 1.5])
     for ax in (left, right):
-        ax.set_facecolor(CHART_SURFACE)
-        ax.grid(True, color=CHART_GRID, linewidth=0.8)
-        ax.set_axisbelow(True)
-        ax.tick_params(colors=CHART_MUTED, labelsize=9)
-        for side in ("top", "right"):
-            ax.spines[side].set_visible(False)
-        for side in ("left", "bottom"):
-            ax.spines[side].set_color(CHART_GRID)
+        style_chart_axes(ax)
     edges = np.arange(0, 38, 1.0)
     left.hist(reference[:, 2] * 3.6, bins=edges, histtype="step", linewidth=2, color=REFERENCE_COLOR, label="reference")
     left.hist(df["speed_kmh"].dropna(), bins=edges, histtype="step", linewidth=2, color=OURS_COLOR, label="ours")
@@ -524,12 +552,111 @@ def write_consistency_report(df, out_md, fps, video_seconds):
     return checks
 
 
+def save_speed_scatter(bins, path):
+    """Our speed against the reference speed, one dot per 1 s bin; on the diagonal the two agree."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    top = 1.05 * max(bins["ours"].max(), bins["ref"].max())
+    fig, ax = plt.subplots(figsize=(6.6, 6.9), facecolor=CHART_SURFACE)
+    style_chart_axes(ax)
+    ax.plot([0, top], [0, top], color=CHART_MUTED, linewidth=1, label="diagonal: ours = reference")
+    ax.plot(bins["ref"], bins["ours"], "o", markersize=3.5, color=OURS_COLOR, alpha=0.45, markeredgewidth=0)
+    ax.legend(loc="lower right", frameon=False, labelcolor=CHART_MUTED, fontsize=9)   # this corner has no dots
+    ax.set_xlim(0, top)
+    ax.set_ylim(0, top)
+    ax.set_aspect("equal")
+    ax.set_xlabel("reference speed (m/s)", color=CHART_MUTED)
+    ax.set_ylabel("our speed (m/s)", color=CHART_MUTED)
+    ax.set_title(f"Our speed against the reference speed (approximate)\n{len(bins)} one-second bins, "
+                 f"{bins.index.get_level_values('track').nunique()} tracks; above the line = ours is faster",
+                 color=CHART_INK, fontsize=11, loc="left")
+    fig.tight_layout()
+    fig.savefig(path, dpi=130, facecolor=CHART_SURFACE)
+    plt.close(fig)
+
+
+def validate():
+    """Report how close the existing movement table is to the reference of the dataset.
+
+    Measurement only: movement.csv and id_map.csv are read as they are, and no
+    setting, table or parameter is changed. Writes validation_report.md and
+    speed_scatter.png to VALIDATION_DIR.
+
+    - position error: distance between (x_m, y_m) and the reference position.
+    - speed error: speed_mps against the reference speed in 1 s bins.
+    - distance: sum of dist_m (speed x time) against reference speed x time.
+    """
+    movement_csv, id_map_csv = Path(OUT_DIR) / "movement.csv", Path(VALIDATION_DIR) / "id_map.csv"
+    for needed in (movement_csv, id_map_csv):
+        if not needed.exists():
+            raise FileNotFoundError(f"{needed} is missing: run 'python src/movement.py' first")
+    fps, _ = video_fps_and_duration(VIDEO_PATH)
+    config = load_field_config()
+    df = pd.read_csv(movement_csv)
+    reference = reference_rows(df, pd.read_csv(id_map_csv))
+
+    position = pd.Series(np.hypot(df["x_m"] - reference[:, 0], df["y_m"] - reference[:, 1]))    # error per row (m)
+    bins, dist = speed_bins(df, reference, fps), distance_per_track(df, reference, fps)
+    error = bins["ours"] - bins["ref"]                                                          # error per bin (m/s)
+    tracks = pd.DataFrame({"pos_mean": position.groupby(df["track_id"]).mean(),
+                           "pos_median": position.groupby(df["track_id"]).median(),
+                           "mae": error.abs().groupby(level="track").mean(), "bias": error.groupby(level="track").mean(),
+                           "ours_m": dist["ours"], "ref_m": dist["ref"]})
+    tracks["diff_pct"] = 100 * (tracks["ours_m"] / tracks["ref_m"] - 1)
+    # Overall: every position and every bin counts once; the distance is the sum over all tracks.
+    overall = {"pos_mean": position.mean(), "pos_median": position.median(), "mae": error.abs().mean(),
+               "bias": error.mean(), "ours_m": dist["ours"].sum(), "ref_m": dist["ref"].sum()}
+    overall["diff_pct"] = 100 * (overall["ours_m"] / overall["ref_m"] - 1)
+
+    pitch = config["pitch"]
+    lines = ["# Validation against the reference of the dataset", "",
+             f"All values are approximate. Input: `{movement_csv.as_posix()}` ({len(df)} rows, {len(tracks)} tracks) with",
+             f"smooth_frames = {config['smooth_frames']} and speed_window_s = {config['speed_window_s']}; clip frame j = "
+             f"reference frame {config['reference_offset']} + j.",
+             f"Speed is compared in 1 s bins per track ({len(bins)} bins). Bias = ours minus reference. Distance = sum of",
+             "dist_m (speed x time) against the reference speed x time over the same frames.", "",
+             "## Overall", "", "| Measure | Value |", "|---|---|",
+             f"| Position error, mean / median (m) | {overall['pos_mean']:.2f} / {overall['pos_median']:.2f} |",
+             f"| Speed, mean absolute error (m/s) | {overall['mae']:.3f} |",
+             f"| Speed, bias (m/s) | {overall['bias']:+.3f} |",
+             f"| Distance covered, all tracks: ours / reference (m) | {overall['ours_m']:.0f} / {overall['ref_m']:.0f} |",
+             f"| Distance difference (%) | {overall['diff_pct']:+.1f} |", "",
+             "## Per track", "",
+             "| Track | Position error mean (m) | Position error median (m) | Speed MAE (m/s) | Speed bias (m/s) "
+             "| Distance ours (m) | Distance reference (m) | Difference (%) |", "|---|---|---|---|---|---|---|---|"]
+    lines += [f"| {track} | {r['pos_mean']:.2f} | {r['pos_median']:.2f} | {r['mae']:.3f} | {r['bias']:+.3f} | "
+              f"{r['ours_m']:.0f} | {r['ref_m']:.0f} | {r['diff_pct']:+.1f} |" for track, r in tracks.iterrows()]
+    lines += ["", "## Limits", "",
+              f"- The reference positions lie on a {pitch['length_m'] / 100:g} x {pitch['width_m'] / 100:g} m grid "
+              "(two decimals of the pitch size), so part of the position error is rounding.",
+              "- The alignment between the clip and the reference is accurate to a few frames.",
+              f"- Everything is measured on one {len(df['frame'].unique()) / fps / 60:.0f}-minute clip."]
+    out_dir = Path(VALIDATION_DIR)
+    (out_dir / "validation_report.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    save_speed_scatter(bins, out_dir / "speed_scatter.png")
+
+    print(f"Input            : {movement_csv} ({len(df)} rows, {len(tracks)} tracks), nothing is changed")
+    print(f"Position error   : mean {overall['pos_mean']:.2f} m, median {overall['pos_median']:.2f} m (approximate); "
+          f"per track mean {tracks['pos_mean'].min():.2f} .. {tracks['pos_mean'].max():.2f} m")
+    print(f"Speed, 1 s bins  : mean absolute error {overall['mae']:.3f} m/s, bias {overall['bias']:+.3f} m/s "
+          f"({len(bins)} bins); per track error {tracks['mae'].min():.3f} .. {tracks['mae'].max():.3f} m/s")
+    print(f"Distance         : ours {overall['ours_m']:.0f} m, reference {overall['ref_m']:.0f} m, difference "
+          f"{overall['diff_pct']:+.1f} %; per track {tracks['diff_pct'].min():+.1f} .. {tracks['diff_pct'].max():+.1f} %")
+    print(f"Outputs in       : {VALIDATION_DIR} (validation_report.md, speed_scatter.png)")
+
+
 def main():
     """Compute movement for TRACKS_CSV; write movement.csv, the reports and the figures.
 
     With the argument "params" the two speed parameters are first chosen
-    against the reference and written to the config file.
+    against the reference and written to the config file. With the argument
+    "validate" nothing is computed again: see validate().
     """
+    if "validate" in sys.argv[1:]:
+        validate()
+        return
     fps, video_seconds = video_fps_and_duration(VIDEO_PATH)
     df = compute_movement(pd.read_csv(TRACKS_CSV), fps)
     df = add_pitch_position(df)
