@@ -1,4 +1,4 @@
-"""Draw tracked boxes, foot points, trails and the pitch grid on the clip (v5).
+"""Draw tracked boxes, foot points, trails, the pitch grid and a minimap on the clip (v6).
 
 v1 drew only the ground truth. v2 made the drawing generic: any table with
 the columns `frame, track_id, x, y, w, h` (pixels, top-left origin, frame
@@ -10,6 +10,11 @@ of every foot point as a fading trail, read from movement.py's output, so
 movement and its jitter can be seen in the video. v5 draws the 5 m pitch grid
 and the pitch markings of the calibration into every frame, under the trails
 and the boxes. The grid is computed once, because the camera does not move.
+v6 adds a panel under the video with a minimap: the pitch seen from above,
+one dot per player at its metric position (movement.py), blue and orange by
+team, with the track ID written in the dot. The video itself is not covered.
+The minimap is drawn by one function (draw_minimap) that only needs the
+positions of a frame, so later stages can reuse it.
 
 Every ID keeps one colour for the whole video and shows its number above
 the box, so a viewer can follow one player. The GT is read with
@@ -20,6 +25,7 @@ once.
 
 import shutil
 import subprocess
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import cv2
@@ -64,6 +70,22 @@ DRAW_GRID = True                 # 5 m grid and pitch markings
 GRID_COLOR = (0, 255, 255)       # BGR yellow
 MARKING_COLOR = (0, 0, 255)      # BGR red
 GRID_OPACITY = 0.45              # the players stay visible through the lines
+# Minimap panel under the video; needs the metric columns of movement.csv.
+DRAW_MINIMAP = True
+PANEL_HEIGHT = 640               # px added under the frame (kept even for H.264)
+PANEL_COLOR = (32, 32, 32)       # BGR dark grey
+MINIMAP_SCALE = 8                # px per metre; with the margin the pitch still fits into the panel
+MINIMAP_MARGIN_M = 4             # shown around the pitch lines, for positions just outside
+PITCH_COLOR = (58, 110, 48)      # BGR dark green
+LINE_COLOR = (235, 235, 235)     # BGR near white: pitch markings of the minimap
+TEAM_COLORS = {"home": (214, 120, 42), "away": (52, 104, 235)}   # BGR blue, orange
+TEAM_NAMES = {"home": "Team A", "away": "Team B"}                # shown in the legend
+NO_TEAM_COLOR = (190, 190, 190)  # track without a team (no id_map.csv or metadata)
+DOT_RADIUS = 12                  # px; large enough for a two-digit ID inside
+SELECT_COLOR = (0, 255, 255)     # BGR yellow ring around a selected track
+# Team of every track: track -> reference player (movement.py validate) -> team.
+ID_MAP_PATH = "outputs/validation/118575/id_map.csv"
+TEAMS_XML = "data/referans/raw/118575/118575_tracker_box_metadata.xml"
 
 
 def id_color(track_id):
@@ -152,6 +174,119 @@ def draw_trails(img, trails, frame, fps):
         cv2.addWeighted(overlay, alpha, img, 1 - alpha, 0, dst=img)
 
 
+def load_teams():
+    """Return {track_id: (side, is_goalkeeper)}; empty if a file is missing.
+
+    The dataset metadata lists every player with team and position, and
+    id_map.csv (written by movement.py) links a GT track to one of these
+    players. side is "home" (shown as Team A) or "away" (Team B).
+    """
+    if not (Path(ID_MAP_PATH).exists() and Path(TEAMS_XML).exists()):
+        print("Teams            : off (id_map.csv or the dataset metadata is missing), dots are grey")
+        return {}
+    root = ET.parse(TEAMS_XML).getroot()
+    side = {team.get("id"): team.get("side") for team in root.iter("team")}
+    players = {player.get("id"): player for player in root.iter("player")}
+    teams = {}
+    for row in pd.read_csv(ID_MAP_PATH).itertuples():
+        player = players.get(str(row.player_id))
+        if player is not None:
+            teams[row.track_id] = (side[player.get("teamId")], player.get("position") == "GK")
+    return teams
+
+
+def to_minimap(points_m):
+    """Pitch metres (x, y) -> minimap pixels. Same orientation as the video:
+    left goal on the left, camera-side touchline at the bottom."""
+    return np.round((np.asarray(points_m, dtype=float) + MINIMAP_MARGIN_M) * MINIMAP_SCALE).astype(np.int32)
+
+
+def minimap_base(config):
+    """Empty minimap: green pitch with the markings of the pitch model, drawn once."""
+    length, width = float(config["pitch"]["length_m"]), float(config["pitch"]["width_m"])
+    w, h = to_minimap((length + MINIMAP_MARGIN_M, width + MINIMAP_MARGIN_M))
+    img = np.full((h, w, 3), PITCH_COLOR, np.uint8)
+    _, marks = pitch_lines(config["landmarks"], length, width)
+    cv2.polylines(img, [to_minimap(line).reshape(-1, 1, 2) for line in marks], False, LINE_COLOR, 2, cv2.LINE_AA)
+    return img
+
+
+def load_minimap(source):
+    """Everything the minimap needs, or None if it is off or the metric table is missing."""
+    path = MOVEMENT_PATHS.get(source)
+    if not DRAW_MINIMAP or path is None or not Path(path).exists():
+        print(f"Minimap          : off (no movement table for {source!r})")
+        return None
+    cols = ["frame", "track_id", "x_m", "y_m", "x_m_smooth", "y_m_smooth", "on_pitch"]
+    table = pd.read_csv(path, usecols=cols).sort_values("frame")
+    # Smoothed position where it exists, raw position otherwise.
+    table["mx"] = table["x_m_smooth"].fillna(table["x_m"])
+    table["my"] = table["y_m_smooth"].fillna(table["y_m"])
+    teams = load_teams()
+    config = load_field_config()
+    print(f"Minimap          : {path} (x_m_smooth, y_m_smooth), {len(teams)} tracks with a team")
+    return {"base": minimap_base(config), "teams": teams, "by_frame": dict(list(table.groupby("frame"))),
+            "pitch_size": f"{config['pitch']['length_m']:g} x {config['pitch']['width_m']:g} m"}
+
+
+def draw_minimap(minimap, frame, selected=None):
+    """Return the minimap image of one frame: one dot per track with its ID inside.
+
+    Only the current position is drawn, no trail: the trails are in the video
+    above, and on the small pitch they hid the dots of players close together.
+    Dot colour = team, white ring = goalkeeper, hollow dot = position flagged
+    on_pitch = 0 by movement.py. `selected` (a track ID) gets a yellow ring;
+    nothing is selected in the video.
+    """
+    img = minimap["base"].copy()
+    teams = minimap["teams"]
+    color_of = lambda tid: TEAM_COLORS.get(teams.get(tid, (None, False))[0], NO_TEAM_COLOR)
+    rows = minimap["by_frame"].get(frame)
+    if rows is None:
+        return img
+    edge = DOT_RADIUS + 4                                    # keeps a whole dot inside the image
+    limit = np.array([img.shape[1] - edge, img.shape[0] - edge])
+    for row in rows.itertuples():
+        x, y = (int(v) for v in np.clip(to_minimap((row.mx, row.my)), edge, limit))
+        color = color_of(row.track_id)
+        if row.on_pitch:
+            cv2.circle(img, (x, y), DOT_RADIUS, color, -1, cv2.LINE_AA)
+        else:
+            cv2.circle(img, (x, y), DOT_RADIUS, PITCH_COLOR, -1, cv2.LINE_AA)
+            cv2.circle(img, (x, y), DOT_RADIUS, color, 2, cv2.LINE_AA)
+        if teams.get(row.track_id, (None, False))[1]:
+            cv2.circle(img, (x, y), DOT_RADIUS + 3, (255, 255, 255), 2, cv2.LINE_AA)
+        if row.track_id == selected:
+            cv2.circle(img, (x, y), DOT_RADIUS + 7, SELECT_COLOR, 2, cv2.LINE_AA)
+        label = str(row.track_id)
+        (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.45, 1)
+        cv2.putText(img, label, (x - tw // 2, y + th // 2), cv2.FONT_HERSHEY_SIMPLEX, 0.45,
+                    (255, 255, 255), 1, cv2.LINE_AA)
+    return img
+
+
+def draw_panel(width, minimap, frame, fps):
+    """Panel under the video: the minimap in the middle, time on the left, the two teams on the right."""
+    panel = np.full((PANEL_HEIGHT, width, 3), PANEL_COLOR, np.uint8)
+    small = draw_minimap(minimap, frame)
+    h, w = small.shape[:2]
+    x0, y0 = (width - w) // 2, (PANEL_HEIGHT - h) // 2
+    panel[y0:y0 + h, x0:x0 + w] = small
+
+    def text(line, x, row, color=(255, 255, 255)):
+        cv2.putText(panel, line, (x, y0 + 40 + 44 * row), cv2.FONT_HERSHEY_SIMPLEX, 0.9, color, 2, cv2.LINE_AA)
+
+    left = x0 - 560
+    text(f"Minimap: pitch from above, {minimap['pitch_size']}", left, 0)
+    text("positions are approximate", left, 1, (190, 190, 190))
+    text(f"time {frame / fps:.1f} s   frame {frame}", left, 3)
+    right = x0 + w + 60
+    for row, side in enumerate(("home", "away")):
+        cv2.circle(panel, (right + DOT_RADIUS, y0 + 32 + 44 * row), DOT_RADIUS, TEAM_COLORS[side], -1, cv2.LINE_AA)
+        text(TEAM_NAMES[side], right + 40, row)
+    return panel
+
+
 def video_info(path):
     """Return (width, height, fps, frame count) of a video."""
     cap = cv2.VideoCapture(str(path))
@@ -164,8 +299,8 @@ def video_info(path):
 
 
 def write_video(boxes, video_path, output_path, title, roi=None, frame_image_path=None,
-                trails=None, grid=None):
-    """Read the clip frame by frame, draw the boxes and write an mp4 of the same size/fps.
+                trails=None, grid=None, minimap=None):
+    """Read the clip frame by frame, draw the boxes and write an mp4 of the same fps.
 
     `boxes` needs the columns frame, track_id, x, y, w, h, foot_x, foot_y. An
     optional `is_valid` column (from the GT reader) marks rows drawn grey;
@@ -173,12 +308,14 @@ def write_video(boxes, video_path, output_path, title, roi=None, frame_image_pat
     pixel polygon) is drawn as a thin outline when given. If
     `frame_image_path` is given, the middle frame is also saved as an image.
     `trails` (from load_trails) are drawn under the boxes, `grid` (from
-    load_grid) under everything.
+    load_grid) under everything. With `minimap` (from load_minimap) a panel of
+    PANEL_HEIGHT px is added under every frame, so the output is higher than
+    the source by that amount.
     """
     if "is_valid" not in boxes.columns:
         boxes = boxes.assign(is_valid=True)
     width, height, fps, n_frames = video_info(video_path)
-    size = (width, height)
+    size = (width, height + (PANEL_HEIGHT if minimap else 0))
     cap = cv2.VideoCapture(video_path)
     out = cv2.VideoWriter(str(output_path), cv2.VideoWriter_fourcc(*"mp4v"), fps, size)
 
@@ -199,6 +336,8 @@ def write_video(boxes, video_path, output_path, title, roi=None, frame_image_pat
         if grid:
             cv2.putText(img, "pitch grid 5 m (approximate)", (20, 92),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.9, (255, 255, 255), 2, cv2.LINE_AA)
+        if minimap:
+            img = np.vstack([img, draw_panel(width, minimap, frame, fps)])
         if frame_image_path and frame == n_frames // 2:
             cv2.imwrite(str(frame_image_path), img)
             print(f"Middle frame     : {frame_image_path}")
@@ -221,23 +360,25 @@ def compress_with_ffmpeg(path):
     print(f"Compressed (H.264): {path.stat().st_size / 1e6:.1f} MB")
 
 
-def check_same_format(source_path, output_path):
-    """Fail if the output's resolution, fps or frame count differ from the source."""
+def check_same_format(source_path, output_path, extra_height=0):
+    """Fail if the output's width, fps or frame count differ from the source,
+    or if its height is not the source height plus `extra_height` (the panel)."""
     src, dst = video_info(source_path), video_info(output_path)
     print(f"Source / output  : {src} / {dst}  (width, height, fps, frames)")
-    if src != dst:
-        raise RuntimeError(f"Output video differs from source: {src} vs {dst}")
+    expected = (src[0], src[1] + extra_height, src[2], src[3])
+    if dst != expected:
+        raise RuntimeError(f"Output video is {dst}, expected {expected}")
 
 
 def draw_boxes(boxes, output_path, title, video_path=VIDEO_PATH, roi=None, frame_image_path=None,
-               trails=None, grid=None):
+               trails=None, grid=None, minimap=None):
     """Draw one box table on the clip, compress and check the result."""
     output = Path(output_path)
     output.parent.mkdir(parents=True, exist_ok=True)
     print(f"{title:<17}: {len(boxes)} boxes, {boxes['track_id'].nunique()} IDs")
-    write_video(boxes, video_path, output, title, roi, frame_image_path, trails, grid)
+    write_video(boxes, video_path, output, title, roi, frame_image_path, trails, grid, minimap)
     compress_with_ffmpeg(output)
-    check_same_format(video_path, output)
+    check_same_format(video_path, output, PANEL_HEIGHT if minimap else 0)
     print(f"Saved to         : {output}")
 
 
@@ -253,7 +394,7 @@ def main(source=SOURCE):
         boxes = add_foot_columns(boxes)
     roi = load_roi(ROI_PATH) if DRAW_ROI_OUTLINE else None
     draw_boxes(boxes, OUTPUT_PATHS[source], source, roi=roi, frame_image_path=frame_image,
-               trails=load_trails(source), grid=load_grid())
+               trails=load_trails(source), grid=load_grid(), minimap=load_minimap(source))
 
 
 if __name__ == "__main__":

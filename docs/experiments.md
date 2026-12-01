@@ -1197,3 +1197,84 @@ In `outputs/validation/118575/` (not versioned):
   limits.
 - `speed_scatter.png`: our speed against the reference speed, one dot per
   1 s bin, with the diagonal drawn.
+
+---
+
+## 2026-12-01 — Minimap panel under the output video
+
+**Goal:** show the metric positions next to the video: a top view of the
+pitch with one dot per player, in the current output video
+(`outputs/118575_latest.mp4`).
+
+### Command
+
+```
+python src/draw_boxes_video.py
+```
+
+It needs `outputs/movement/118575_gt/movement.csv` (run
+`python src/movement.py` first) and, for the team colours,
+`outputs/validation/118575/id_map.csv` (written by `movement.py`) and the
+dataset metadata `data/referans/raw/118575/118575_tracker_box_metadata.xml`.
+
+### Layout
+
+Four ways of showing the minimap were considered:
+
+| Option | Why not / why |
+|---|---|
+| Drawn over the video | hides players or is too small to read |
+| A separate video | the link between a player and its dot is lost |
+| Video left, minimap right | the frame is 4096 px wide already; it would become wider |
+| Video on top, panel below (chosen) | the video is not covered, the minimap is large, and the panel has room left for later values |
+
+The panel is 640 px high, so the output is 4096 x 1720 (source: 4096 x 1080).
+The script checks that width, frame rate and frame count equal the source
+and that the height is the source height plus the panel.
+
+### What the panel shows (`src/draw_boxes_video.py` v6)
+
+- **Minimap** in the middle, 8 px per metre (105 x 68 m -> 840 x 544 px, plus
+  4 m around the lines). Orientation as in the video: left goal on the left,
+  camera-side touchline at the bottom. The markings come from
+  `calibrate.pitch_lines`, the same pitch model as the grid in the video.
+- **One dot per player** at (`x_m_smooth`, `y_m_smooth`) of `movement.csv`,
+  with the **track ID** written in the dot. The same ID stands above the box
+  in the video, so a player can be found in both views.
+- **Team colour:** blue = Team A, orange = Team B (the home and the away
+  side of the dataset metadata). The team of a track comes from `id_map.csv`
+  (track -> reference player) and the metadata of the dataset
+  (player -> team, position). 11 tracks belong to each team.
+- **White ring** = goalkeeper (tracks 20 and 21).
+- **Hollow dot** = position flagged `on_pitch = 0` (more than 2 m outside the
+  lines). A dot outside the minimap is drawn at its edge.
+- **No trail** on the minimap, only the current position. The trails are in
+  the video above; on the small pitch they hid the dots of players who stand
+  close together.
+- Left: time and frame number. Right: the two team colours (Team A, Team B).
+  The ring and the hollow dot have no text in the panel; they are explained
+  here.
+
+`draw_minimap(minimap, frame, selected=None)` returns the minimap of one
+frame as an image and does not depend on the video. `selected` marks one
+track with a yellow ring; it is not used in the video.
+
+### Result
+
+- `outputs/118575_latest.mp4`: 4096 x 1720, 25 fps, 3000 frames, H.264 at
+  CRF 23, 143 MB (not versioned). It replaces the video without the
+  panel.
+- `outputs/118575_latest_frame.jpg`: frame 1500 of the new video
+  (versioned).
+
+Things to see in the video:
+
+- The dots are steadier than the positions deserve to look: they use the
+  5-frame smoothed positions. On the far side a dot still wobbles while its
+  player stands, the same pixel noise that the speed computation has to
+  handle.
+- Around 85 s, track 1 stands behind the left goal line; its dot is hollow
+  and sits at the left edge of the minimap.
+
+All positions are approximate (median position error 1.36 m against the
+reference, see the validation above).
