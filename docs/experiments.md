@@ -1370,3 +1370,51 @@ position from the dataset metadata (for example RB or GK).
 
 All values are approximate; the limits of the validation above apply. Peak
 speeds in particular are not reliable.
+
+---
+
+## 2026-12-02 — Pitch grid on the minimap
+
+**Goal:** make it easier to compare where a player stands in the video and
+where its dot is on the minimap.
+
+### Command
+
+```
+python src/draw_boxes_video.py
+```
+
+### Change (`src/draw_boxes_video.py`, `minimap_base()`)
+
+The 5 m grid of the video is now also drawn on the minimap. Both come from
+the same lines (`calibrate.pitch_lines`, 36 grid lines): in the video they
+are mapped to pixels with the calibration and follow the curve of the image,
+on the minimap they are straight, because the minimap is drawn in metres.
+A square of the video is therefore the same square on the minimap, and a
+player can be found by counting squares from a pitch line.
+
+- The grid is drawn once into the empty minimap, under the pitch markings
+  and the dots.
+- 1 px wide, the same yellow as in the video, blended in at 35 %
+  (`MINIMAP_GRID_OPACITY`): readable, but the dots and the white markings
+  stay in front.
+- With `DRAW_GRID = False` neither the video nor the minimap has a grid.
+- `viewer.py` draws its minimap with the same function and shows the grid
+  as well.
+
+As in the video, the last row of squares is only 3 m deep (65 to 68 m), the
+grid starts at the left far corner.
+
+### Result
+
+- `outputs/118575_latest.mp4`: 4096 x 1720, 25 fps, 3000 frames, H.264 at
+  CRF 23 (not versioned). It replaces the video without the grid on the
+  minimap.
+- `outputs/118575_latest_frame.jpg`: frame 1500 of the new video
+  (versioned).
+
+The grid does not make the positions more accurate. A dot and the foot
+point of its box lie in the same square because both views use the same
+calibration; the error of that calibration (median position error 1.36 m
+against the reference, more on the far side) is in both views alike. All
+positions are approximate.

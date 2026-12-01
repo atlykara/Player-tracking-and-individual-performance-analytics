@@ -78,6 +78,10 @@ MINIMAP_SCALE = 8                # px per metre; with the margin the pitch still
 MINIMAP_MARGIN_M = 4             # shown around the pitch lines, for positions just outside
 PITCH_COLOR = (58, 110, 48)      # BGR dark green
 LINE_COLOR = (235, 235, 235)     # BGR near white: pitch markings of the minimap
+# The grid of the video again on the minimap (same lines, same yellow), so a
+# player can be found in the same square in both views. It is thin and faint:
+# it only has to be readable, the dots and the markings stay in front.
+MINIMAP_GRID_OPACITY = 0.35
 TEAM_COLORS = {"home": (214, 120, 42), "away": (52, 104, 235)}   # BGR blue, orange
 TEAM_NAMES = {"home": "Team A", "away": "Team B"}                # shown in the legend
 NO_TEAM_COLOR = (190, 190, 190)  # track without a team (no id_map.csv or metadata)
@@ -204,11 +208,19 @@ def to_minimap(points_m, scale=MINIMAP_SCALE):
 
 
 def minimap_base(config, scale=MINIMAP_SCALE):
-    """Empty minimap: green pitch with the markings of the pitch model, drawn once."""
+    """Empty minimap: green pitch, the grid of the video and the pitch markings, drawn once.
+
+    The grid lines are the ones load_grid() maps into the video (pitch_lines),
+    here drawn straight in metres, so square k of the video is square k here.
+    """
     length, width = float(config["pitch"]["length_m"]), float(config["pitch"]["width_m"])
     w, h = to_minimap((length + MINIMAP_MARGIN_M, width + MINIMAP_MARGIN_M), scale)
     img = np.full((h, w, 3), PITCH_COLOR, np.uint8)
-    _, marks = pitch_lines(config["landmarks"], length, width)
+    grid, marks = pitch_lines(config["landmarks"], length, width)
+    if DRAW_GRID:                           # no grid in the video, none here
+        overlay = img.copy()
+        cv2.polylines(overlay, [to_minimap(line, scale).reshape(-1, 1, 2) for line in grid], False, GRID_COLOR, 1, cv2.LINE_AA)
+        cv2.addWeighted(overlay, MINIMAP_GRID_OPACITY, img, 1 - MINIMAP_GRID_OPACITY, 0, dst=img)
     cv2.polylines(img, [to_minimap(line, scale).reshape(-1, 1, 2) for line in marks], False, LINE_COLOR, 2, cv2.LINE_AA)
     return img
 
