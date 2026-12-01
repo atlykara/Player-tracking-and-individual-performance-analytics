@@ -41,6 +41,8 @@ Run from the project root:
 6. `python src/draw_boxes_video.py`: draws the table chosen by `SOURCE`
    (`"gt"`, default → `outputs/118575_latest.mp4`, with foot point trails
    from step 5; `"tracking"` → the tracker video in the run folder).
+7. `python src/viewer.py`: plays the clip in a window; a click on a player
+   (video or minimap) shows that player's speed and distance so far.
 
 Steps 2–3 only matter for the tracker comparison; the current output needs
 steps 1 (ROI outline), 4, 5 and 6.

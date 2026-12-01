@@ -175,11 +175,12 @@ def draw_trails(img, trails, frame, fps):
 
 
 def load_teams():
-    """Return {track_id: (side, is_goalkeeper)}; empty if a file is missing.
+    """Return {track_id: (side, is_goalkeeper, position)}; empty if a file is missing.
 
     The dataset metadata lists every player with team and position, and
     id_map.csv (written by movement.py) links a GT track to one of these
-    players. side is "home" (shown as Team A) or "away" (Team B).
+    players. side is "home" (shown as Team A) or "away" (Team B); position
+    is the short name of the metadata, for example "RB" or "GK".
     """
     if not (Path(ID_MAP_PATH).exists() and Path(TEAMS_XML).exists()):
         print("Teams            : off (id_map.csv or the dataset metadata is missing), dots are grey")
@@ -191,28 +192,33 @@ def load_teams():
     for row in pd.read_csv(ID_MAP_PATH).itertuples():
         player = players.get(str(row.player_id))
         if player is not None:
-            teams[row.track_id] = (side[player.get("teamId")], player.get("position") == "GK")
+            position = player.get("position")
+            teams[row.track_id] = (side[player.get("teamId")], position == "GK", position)
     return teams
 
 
-def to_minimap(points_m):
+def to_minimap(points_m, scale=MINIMAP_SCALE):
     """Pitch metres (x, y) -> minimap pixels. Same orientation as the video:
     left goal on the left, camera-side touchline at the bottom."""
-    return np.round((np.asarray(points_m, dtype=float) + MINIMAP_MARGIN_M) * MINIMAP_SCALE).astype(np.int32)
+    return np.round((np.asarray(points_m, dtype=float) + MINIMAP_MARGIN_M) * scale).astype(np.int32)
 
 
-def minimap_base(config):
+def minimap_base(config, scale=MINIMAP_SCALE):
     """Empty minimap: green pitch with the markings of the pitch model, drawn once."""
     length, width = float(config["pitch"]["length_m"]), float(config["pitch"]["width_m"])
-    w, h = to_minimap((length + MINIMAP_MARGIN_M, width + MINIMAP_MARGIN_M))
+    w, h = to_minimap((length + MINIMAP_MARGIN_M, width + MINIMAP_MARGIN_M), scale)
     img = np.full((h, w, 3), PITCH_COLOR, np.uint8)
     _, marks = pitch_lines(config["landmarks"], length, width)
-    cv2.polylines(img, [to_minimap(line).reshape(-1, 1, 2) for line in marks], False, LINE_COLOR, 2, cv2.LINE_AA)
+    cv2.polylines(img, [to_minimap(line, scale).reshape(-1, 1, 2) for line in marks], False, LINE_COLOR, 2, cv2.LINE_AA)
     return img
 
 
-def load_minimap(source):
-    """Everything the minimap needs, or None if it is off or the metric table is missing."""
+def load_minimap(source, scale=MINIMAP_SCALE, dot_radius=DOT_RADIUS):
+    """Everything the minimap needs, or None if it is off or the metric table is missing.
+
+    `scale` (px per metre) and `dot_radius` are those of the video panel by
+    default; viewer.py draws a smaller minimap with the same functions.
+    """
     path = MOVEMENT_PATHS.get(source)
     if not DRAW_MINIMAP or path is None or not Path(path).exists():
         print(f"Minimap          : off (no movement table for {source!r})")
@@ -225,8 +231,17 @@ def load_minimap(source):
     teams = load_teams()
     config = load_field_config()
     print(f"Minimap          : {path} (x_m_smooth, y_m_smooth), {len(teams)} tracks with a team")
-    return {"base": minimap_base(config), "teams": teams, "by_frame": dict(list(table.groupby("frame"))),
+    return {"base": minimap_base(config, scale), "teams": teams, "by_frame": dict(list(table.groupby("frame"))),
+            "scale": scale, "dot_radius": dot_radius,
             "pitch_size": f"{config['pitch']['length_m']:g} x {config['pitch']['width_m']:g} m"}
+
+
+def minimap_dot(minimap, x_m, y_m):
+    """Minimap pixel of a pitch position, moved inside the image so that the whole dot is visible."""
+    edge = minimap["dot_radius"] + 4
+    h, w = minimap["base"].shape[:2]
+    x, y = np.clip(to_minimap((x_m, y_m), minimap["scale"]), edge, (w - edge, h - edge))
+    return int(x), int(y)
 
 
 def draw_minimap(minimap, frame, selected=None):
@@ -236,7 +251,7 @@ def draw_minimap(minimap, frame, selected=None):
     above, and on the small pitch they hid the dots of players close together.
     Dot colour = team, white ring = goalkeeper, hollow dot = position flagged
     on_pitch = 0 by movement.py. `selected` (a track ID) gets a yellow ring;
-    nothing is selected in the video.
+    nothing is selected in the video, viewer.py uses it.
     """
     img = minimap["base"].copy()
     teams = minimap["teams"]
@@ -244,23 +259,23 @@ def draw_minimap(minimap, frame, selected=None):
     rows = minimap["by_frame"].get(frame)
     if rows is None:
         return img
-    edge = DOT_RADIUS + 4                                    # keeps a whole dot inside the image
-    limit = np.array([img.shape[1] - edge, img.shape[0] - edge])
+    radius = minimap["dot_radius"]
+    font_scale = 0.45 * radius / DOT_RADIUS                  # the ID stays inside a smaller dot
     for row in rows.itertuples():
-        x, y = (int(v) for v in np.clip(to_minimap((row.mx, row.my)), edge, limit))
+        x, y = minimap_dot(minimap, row.mx, row.my)
         color = color_of(row.track_id)
         if row.on_pitch:
-            cv2.circle(img, (x, y), DOT_RADIUS, color, -1, cv2.LINE_AA)
+            cv2.circle(img, (x, y), radius, color, -1, cv2.LINE_AA)
         else:
-            cv2.circle(img, (x, y), DOT_RADIUS, PITCH_COLOR, -1, cv2.LINE_AA)
-            cv2.circle(img, (x, y), DOT_RADIUS, color, 2, cv2.LINE_AA)
+            cv2.circle(img, (x, y), radius, PITCH_COLOR, -1, cv2.LINE_AA)
+            cv2.circle(img, (x, y), radius, color, 2, cv2.LINE_AA)
         if teams.get(row.track_id, (None, False))[1]:
-            cv2.circle(img, (x, y), DOT_RADIUS + 3, (255, 255, 255), 2, cv2.LINE_AA)
+            cv2.circle(img, (x, y), radius + 3, (255, 255, 255), 2, cv2.LINE_AA)
         if row.track_id == selected:
-            cv2.circle(img, (x, y), DOT_RADIUS + 7, SELECT_COLOR, 2, cv2.LINE_AA)
+            cv2.circle(img, (x, y), radius + 7, SELECT_COLOR, 2, cv2.LINE_AA)
         label = str(row.track_id)
-        (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.45, 1)
-        cv2.putText(img, label, (x - tw // 2, y + th // 2), cv2.FONT_HERSHEY_SIMPLEX, 0.45,
+        (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, font_scale, 1)
+        cv2.putText(img, label, (x - tw // 2, y + th // 2), cv2.FONT_HERSHEY_SIMPLEX, font_scale,
                     (255, 255, 255), 1, cv2.LINE_AA)
     return img
 

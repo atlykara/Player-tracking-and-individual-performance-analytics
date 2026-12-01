@@ -78,6 +78,8 @@ MIN_HALF_WINDOW = 2         # speed needs positions at least 2 frames before and
 SMOOTH_GRID = [5, 9, 13, 25]        # smoothing windows tried (frames)
 WINDOW_GRID = [0.5, 1.0]            # speed windows tried (seconds)
 MAE_TIE_MPS = 0.02          # settings this close to the best speed error count as equal
+# Speed zones for the running statistics: name and upper limit in km/h.
+SPEED_ZONES = [("walk", 7), ("jog", 14), ("run", 20), ("high speed", 25), ("sprint", float("inf"))]
 CHART_SURFACE, CHART_INK, CHART_MUTED, CHART_GRID = "#fcfcfb", "#0b0b0b", "#52514e", "#e4e3de"
 OURS_COLOR, REFERENCE_COLOR, RAW_COLOR = "#2a78d6", "#eb6834", "#b9b8b2"
 
@@ -304,6 +306,33 @@ def add_metric_speed(df, fps, smooth_frames, speed_window_s):
     df["dist_m"] = df["speed_mps"] * by_piece["timestamp"].diff()
     df["speed_mps_raw"] = np.hypot(by_piece["x_m"].diff(), by_piece["y_m"].diff()) / by_piece["timestamp"].diff()
     df["speed_flag"] = (df["speed_mps"] > SPEED_FLAG_MPS).astype(int)
+    return df
+
+
+def add_running_stats(df):
+    """Add what is known about a player up to each row, for a view that follows the clip.
+
+    Every value uses only the rows of the same track up to the current one,
+    never later ones:
+    - dist_so_far_m: sum of dist_m.
+    - top_speed_kmh: highest speed_kmh so far; rows with speed_flag = 1
+      (above SPEED_FLAG_MPS) do not count, because such peaks are not reliable.
+    - mean_speed_kmh: distance so far divided by the time in which a speed
+      was measured.
+    - zone: index into SPEED_ZONES of the current speed (-1 without a speed).
+    - zone_s_0 .. zone_s_4: seconds spent in each speed zone so far.
+    """
+    by_track = df.groupby("track_id")
+    step = by_track["timestamp"].diff().where(df["dist_m"].notna(), 0.0).fillna(0.0)   # seconds that count
+    df["dist_so_far_m"] = df["dist_m"].fillna(0.0).groupby(df["track_id"]).cumsum()
+    reliable = df["speed_kmh"].where(df["speed_flag"] == 0)
+    df["top_speed_kmh"] = reliable.groupby(df["track_id"]).cummax().groupby(df["track_id"]).ffill()
+    seconds = step.groupby(df["track_id"]).cumsum()
+    df["mean_speed_kmh"] = (df["dist_so_far_m"] / seconds.where(seconds > 0)) * 3.6
+    limits = [limit for _, limit in SPEED_ZONES[:-1]]
+    df["zone"] = np.where(df["speed_kmh"].notna(), np.digitize(df["speed_kmh"].fillna(0.0), limits), -1)
+    for i in range(len(SPEED_ZONES)):
+        df[f"zone_s_{i}"] = step.where(df["zone"] == i, 0.0).groupby(df["track_id"]).cumsum()
     return df
 
 

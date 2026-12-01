@@ -1278,3 +1278,95 @@ Things to see in the video:
 
 All positions are approximate (median position error 1.36 m against the
 reference, see the validation above).
+
+---
+
+## 2026-12-01 — Player viewer: values of one selected player while the clip plays
+
+**Goal:** an interactive view of the results. The clip plays like a live
+picture; a click on a player opens a card with what is known about that
+player up to the current moment. Only the selected player has a card.
+
+### Command
+
+```
+python src/viewer.py
+```
+
+It needs `outputs/movement/118575_gt/movement.csv` (run
+`python src/movement.py` first) and, for team and position, the same two
+files as the minimap of the output video.
+
+| Control | Effect |
+|---|---|
+| left click on a box in the video or on a dot of the minimap | select that player |
+| left click on empty grass, or Esc | clear the selection |
+| space | pause / play |
+| a / d (or left / right arrow) | 5 s back / forward |
+| q | quit |
+
+### Design decisions
+
+- **A plain OpenCV window**, like the point and ROI selection tools of the
+  project: no new library, and the minimap is drawn by the functions of
+  `draw_boxes_video.py`. A web page or a GUI toolkit would add a second code
+  base for the same picture.
+- **Recorded data, shown as if live.** The values of a frame use only rows
+  up to that frame (`movement.add_running_stats`), so the card never shows
+  something that has not happened yet in the clip. One exception has to be
+  named: the speed of a frame is a centred difference over 1 s, so it uses
+  positions up to 0.5 s after the frame. A real live system would show it
+  0.5 s late.
+- **Two ways to select.** Far players are only a few pixels wide and their
+  boxes overlap in a crowd; there the dot on the minimap is the easier
+  target. A click selects the box it is in or, within 30 original pixels,
+  the nearest one.
+- **View size.** The view is composed at 1920 px width (video 1920 x 506,
+  panel 470 px) and then fitted to the screen. Drawing at 4096 px width
+  with all overlays takes about 0.15 s per frame and cannot follow 25 fps.
+  In the viewer only thin boxes and IDs are drawn, plus the 3 s trail of the
+  selected player.
+
+### The card
+
+| Line | Source |
+|---|---|
+| speed now (km/h) | `speed_kmh` of the frame |
+| distance so far (m) | running sum of `dist_m` (speed x time) |
+| top speed so far (km/h) | running maximum of `speed_kmh`; rows with `speed_flag = 1` do not count |
+| mean speed so far (km/h) | distance so far / time with a measured speed |
+| speed, last 10 s | `speed_kmh` as a line, with the zone limits |
+| time in speed zones so far | share of the time per zone |
+
+Speed zones (km/h): walk below 7, jog 7 to 14, run 14 to 20, high speed 20
+to 25, sprint above 25 (`SPEED_ZONES` in `movement.py`). Over the whole clip
+and all players the zones hold 54.6 %, 29.2 %, 12.3 %, 3.3 % and 0.6 % of the
+rows with a speed.
+
+The title of the card gives the track ID, the team (Team A / Team B) and the
+position from the dataset metadata (for example RB or GK).
+
+### Code changes
+
+- `src/viewer.py` (new): the window, the selection and the card.
+- `src/movement.py`: `SPEED_ZONES` and `add_running_stats(df)`. They are
+  computed when the viewer starts; `movement.csv` is unchanged.
+- `src/draw_boxes_video.py`: the minimap functions take the scale and the
+  dot radius as parameters, so the viewer can draw a smaller minimap
+  (6 px per metre) with the same code; `load_teams` also returns the
+  position. The panel of the output video is unchanged, pixel for pixel
+  (checked on five frames), so the video was not rendered again.
+
+### Checks
+
+- A click on the centre of every box and of every minimap dot, on 31 frames
+  spread over the clip (1364 clicks), selects the right track every time.
+- The window was run with clicks and keys: selection on the minimap and in
+  the video, Esc, pause, both seek directions and quit behave as described.
+- In the test run, building one view took 15 to 30 ms and the clip played
+  at about 21 frames per second; the rate reached is written in the panel.
+  A jump (a / d) can take a moment, because the video is decoded from the
+  previous key frame.
+
+All values are approximate; the limits of the validation above apply. Peak
+speeds in particular are not reliable.
