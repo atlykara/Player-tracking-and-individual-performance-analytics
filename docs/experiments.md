@@ -1418,3 +1418,107 @@ point of its box lie in the same square because both views use the same
 calibration; the error of that calibration (median position error 1.36 m
 against the reference, more on the far side) is in both views alike. All
 positions are approximate.
+
+---
+
+## 2026-12-02 — Steadier dots on the minimap
+
+**Goal:** the dots of the minimap moved in small waves, most visibly while a
+player runs. Find the cause and remove it from the picture.
+
+### Cause (measured on `movement.csv`, GT boxes)
+
+The clip was cut into 4 s windows per track (660 windows) and the movement of
+the box was split by frequency.
+
+| Speed class | Bottom of the box, 1.5-4 Hz (px RMS) | Strongest frequency (Hz) | Bottom of the box, above 4 Hz (px RMS) |
+|---|---|---|---|
+| standing, below 0.5 m/s | 0.23 | - | 0.24 |
+| walking, 0.5-2 m/s | 0.44 | 1.75 | 0.39 |
+| jogging, 2-4 m/s | 0.73 | 2.12 | 0.61 |
+| running, above 4 m/s | 1.08 | 3.25 | 0.92 |
+
+Three things add up:
+
+1. **Steps.** The bottom of the box moves up and down with every step. The
+   movement grows with the speed and its frequency rises from 1.75 Hz
+   (walking) to 3.25 Hz (running), which is the step rate.
+2. **Box noise.** A part of about the same size lies above 4 Hz and has
+   nothing to do with steps: the boxes are whole pixels and move a little
+   from frame to frame.
+3. **Perspective.** One pixel of depth is up to half a metre on the far
+   side, so the wobble is 2 to 3 times larger across the pitch (`y_m`) than
+   along it (`x_m`): 0.25 m RMS in the far strip, 0.12 m near the camera
+   (1.5-4 Hz, moving players).
+
+The minimap showed `x_m_smooth`, `y_m_smooth`, the 5-frame mean. Five frames
+(0.2 s) remove the noise above 4 Hz but let most of the step movement pass:
+of 0.28 m RMS wobble in the raw positions (depth, above 1.5 Hz), 0.15 m was
+still in the picture.
+
+### What was compared
+
+Every candidate is the position that the minimap would show. Wobble = what
+is left above 1.5 Hz in depth (moving players). Path = length of the line a
+dot draws against the reference distance. Position error against the
+reference positions of the dataset. Shift = how far a dot moves away from
+the 5-frame mean while its player runs.
+
+| Shown position | Wobble (m RMS) | Path (%) | Position error, median (m) | Shift while running, p99 (m) |
+|---|---|---|---|---|
+| 5-frame mean (before) | 0.147 | +38.3 | 1.348 | - |
+| 13-frame mean (0.52 s) | 0.041 | +7.9 | 1.340 | 0.75 |
+| 19-frame mean (0.76 s) | 0.031 | +2.3 | 1.337 | 0.89 |
+| 25-frame mean (1 s) | 0.026 | -0.8 | 1.335 | 1.01 |
+| **low-pass 1 Hz, forwards and backwards** | **0.018** | **+4.0** | **1.340** | **0.69** |
+| low-pass 0.6 Hz | 0.003 | -0.9 | 1.336 | 0.89 |
+| lowest box bottom of 9 frames, then 5-frame mean | 0.103 | +18.4 | 1.677 | 2.22 |
+
+- The low-pass at 1 Hz leaves less wobble than the 13-frame mean, draws a
+  shorter path and moves the dots less. The cut-off has a reason: the steps
+  lie at 1.75 Hz and above, a player's change of place is slower.
+- No smoothing makes the position error against the reference worse.
+- Taking the lowest point of the box bottom (the moment a foot is on the
+  ground) does not help: the position error rises from 1.35 m to 1.68 m.
+
+### Change (`src/draw_boxes_video.py`, `add_shown_position()`)
+
+The minimap now shows `x_m`, `y_m` filtered with a second-order Butterworth
+low-pass at `MINIMAP_LOWPASS_HZ = 1.0`, run forwards and backwards
+(`scipy.signal.filtfilt`), per track. A gap (`gap_flag`) starts a new piece,
+as in `movement.py`.
+
+- **For the picture only.** `movement.csv`, speed and distance are not
+  changed; they keep `smooth_frames` and the 1 s speed window, and the
+  validation numbers stay as they are.
+- `viewer.py` reads the same positions and shows the steadier dots too. The
+  values on its card do not change.
+- The trails in the video are drawn in pixels with the 5-frame mean and are
+  not changed.
+
+### Result
+
+| | Before (5-frame mean) | Now (low-pass 1 Hz) |
+|---|---|---|
+| Wobble above 1.5 Hz, depth (m RMS) | 0.147 | 0.018 |
+| Path of a dot against the reference distance (%) | +38.3 | +4.0 |
+| Position error, median / p95 (m) | 1.348 / 3.157 | 1.340 / 3.137 |
+
+A dot now stands 0.08 m (median) from its earlier place, 0.57 m at p99. The
+44 rows with more than 1.2 m are places where the box itself jumps in one
+frame (for example track 5 at frame 1800: the bottom of the box drops by
+23 px and comes back); the 5-frame mean followed the jump, the low-pass
+does not.
+
+`outputs/118575_latest.mp4` and `outputs/118575_latest_frame.jpg` were
+rendered again (same format as before).
+
+### Limits
+
+- The filter looks about half a second ahead as well as back. This is fine
+  for a recorded clip; a live picture would need a one-sided filter and
+  would show the dots late.
+- Sharp turns are rounded slightly.
+- The dots look steadier, they are not more accurate: the error of the
+  calibration is unchanged. All positions are approximate.
+- The comparison was run with scratch scripts that are not versioned.

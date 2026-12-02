@@ -12,7 +12,9 @@ and the pitch markings of the calibration into every frame, under the trails
 and the boxes. The grid is computed once, because the camera does not move.
 v6 adds a panel under the video with a minimap: the pitch seen from above,
 one dot per player at its metric position (movement.py), blue and orange by
-team, with the track ID written in the dot. The video itself is not covered.
+team, with the track ID written in the dot. The shown positions are low-pass
+filtered, so the dots do not wobble with every step of a player. The video
+itself is not covered.
 The minimap is drawn by one function (draw_minimap) that only needs the
 positions of a frame, so later stages can reuse it.
 
@@ -31,6 +33,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 import pandas as pd
+from scipy.signal import butter, filtfilt
 
 from calibrate import load_field_config, pitch_lines, pitch_to_pixel
 from evaluate_tracking import load_ground_truth
@@ -82,6 +85,12 @@ LINE_COLOR = (235, 235, 235)     # BGR near white: pitch markings of the minimap
 # player can be found in the same square in both views. It is thin and faint:
 # it only has to be readable, the dots and the markings stay in front.
 MINIMAP_GRID_OPACITY = 0.35
+# Positions shown on the minimap are low-pass filtered, for the picture only.
+# Measured on the GT boxes: the bottom of a box moves up and down with every
+# step, at 1.75 Hz (walking) to 3.25 Hz (running), and one pixel of depth is up
+# to half a metre on the far side, so the dots wobbled. A player's real change
+# of place is slower than a step, so the cut-off lies just below the steps.
+MINIMAP_LOWPASS_HZ = 1.0
 TEAM_COLORS = {"home": (214, 120, 42), "away": (52, 104, 235)}   # BGR blue, orange
 TEAM_NAMES = {"home": "Team A", "away": "Team B"}                # shown in the legend
 NO_TEAM_COLOR = (190, 190, 190)  # track without a team (no id_map.csv or metadata)
@@ -225,6 +234,28 @@ def minimap_base(config, scale=MINIMAP_SCALE):
     return img
 
 
+def add_shown_position(table, fps):
+    """Add mx, my: the position (metres) that the minimap shows for every row.
+
+    x_m and y_m are low-pass filtered at MINIMAP_LOWPASS_HZ. The filter runs
+    forwards and backwards over the track (filtfilt), so the dot is not late,
+    but it looks up to about half a second ahead: fine for a recorded clip.
+    It is used for the picture only; speed and distance keep their own
+    smoothing in movement.py.
+
+    As in movement.py a gap (gap_flag) starts a new piece and the filter never
+    reaches across it. A piece too short for the filter keeps its raw values.
+    """
+    b, a = butter(2, MINIMAP_LOWPASS_HZ / (fps / 2))
+    shortest = 3 * max(len(a), len(b))              # filtfilt needs more rows than this
+    steady = lambda s: filtfilt(b, a, s) if len(s) > shortest else s.to_numpy()
+    table = table.sort_values(["track_id", "frame"]).reset_index(drop=True)
+    pieces = [table["track_id"], table.groupby("track_id")["gap_flag"].cumsum().rename("piece")]
+    table["mx"] = table.groupby(pieces)["x_m"].transform(steady)
+    table["my"] = table.groupby(pieces)["y_m"].transform(steady)
+    return table
+
+
 def load_minimap(source, scale=MINIMAP_SCALE, dot_radius=DOT_RADIUS):
     """Everything the minimap needs, or None if it is off or the metric table is missing.
 
@@ -235,14 +266,11 @@ def load_minimap(source, scale=MINIMAP_SCALE, dot_radius=DOT_RADIUS):
     if not DRAW_MINIMAP or path is None or not Path(path).exists():
         print(f"Minimap          : off (no movement table for {source!r})")
         return None
-    cols = ["frame", "track_id", "x_m", "y_m", "x_m_smooth", "y_m_smooth", "on_pitch"]
-    table = pd.read_csv(path, usecols=cols).sort_values("frame")
-    # Smoothed position where it exists, raw position otherwise.
-    table["mx"] = table["x_m_smooth"].fillna(table["x_m"])
-    table["my"] = table["y_m_smooth"].fillna(table["y_m"])
+    cols = ["frame", "track_id", "x_m", "y_m", "gap_flag", "on_pitch"]
+    table = add_shown_position(pd.read_csv(path, usecols=cols), video_info(VIDEO_PATH)[2])
     teams = load_teams()
     config = load_field_config()
-    print(f"Minimap          : {path} (x_m_smooth, y_m_smooth), {len(teams)} tracks with a team")
+    print(f"Minimap          : {path} (x_m, y_m, low-pass {MINIMAP_LOWPASS_HZ:g} Hz), {len(teams)} tracks with a team")
     return {"base": minimap_base(config, scale), "teams": teams, "by_frame": dict(list(table.groupby("frame"))),
             "scale": scale, "dot_radius": dot_radius,
             "pitch_size": f"{config['pitch']['length_m']:g} x {config['pitch']['width_m']:g} m"}
