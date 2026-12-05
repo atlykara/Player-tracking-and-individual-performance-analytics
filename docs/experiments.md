@@ -1522,3 +1522,109 @@ rendered again (same format as before).
 - The dots look steadier, they are not more accurate: the error of the
   calibration is unchanged. All positions are approximate.
 - The comparison was run with scratch scripts that are not versioned.
+
+## 2026-12-05 — Heat maps and pitch zones
+
+**Goal:** show where the players spent the time of the clip: a heat map per
+team and per player, and the share of the time in nine pitch zones. Both are
+built on the metric positions of `movement.csv`; nothing is measured again.
+
+### Command
+
+```
+python src/heatmap.py        all figures and zones.csv
+python src/heatmap.py 13     only the large figure of track 13
+```
+
+It needs `outputs/movement/118575_gt/movement.csv` and, for the teams, the
+same two files as the minimap (`id_map.csv`, the dataset metadata).
+
+### Method
+
+- **Input rows:** `x_m_smooth`, `y_m_smooth` of the rows with `on_pitch = 1`:
+  65,798 of 66,000 rows. The 202 rows with `on_pitch = 0` stay in
+  `movement.csv` and are only left out here. Every row is one frame, so it
+  counts 1 / 25 s = 0.04 s.
+- **Heat map:** the pitch and 4 m around it (the area of the minimap) are cut
+  into cells of 1 m x 1 m, 113 x 76 cells. The time of a row goes to the cell
+  of its position, then the grid is blurred with a Gaussian of 2 m
+  (`BLUR_M`). A cell holds seconds, and the cells of a player add up to that
+  player's time on the pitch.
+- **Why 2 m:** the positions are 1.36 m (median) from the reference of the
+  dataset, so a single cell is finer than what is known. The blur spreads a
+  position over about that uncertainty and still keeps the lane of a player
+  visible.
+- **Zones:** 3 x 3 equal zones, 35 m along the pitch and 22.67 m across it.
+  They are named as the team sees them: defence, middle, attack and left,
+  centre, right. A team defends the half in which its goalkeeper stands
+  (mean `x_m`): Team A's goalkeeper (track 21) stands at 95.6 m, so Team A
+  attacks to the left; Team B's (track 20) at 17.9 m, so Team B attacks to
+  the right. For the team that attacks to the left both zone indexes are
+  reversed. A position up to 2 m outside the lines counts for the nearest
+  zone.
+- **Team values** use the 10 outfield players. The goalkeeper stands in a few
+  cells and would be the only dark spot of a team heat map.
+- **Colour:** one colour per team, the same blue and orange as on the
+  minimap, from the light surface (no time) to a dark step (most time). The
+  small maps of the players each have their own scale, because a player who
+  stands still and one who covers the pitch differ too much for one scale.
+
+### Outputs (`outputs/heatmaps/`)
+
+| File | Content |
+|---|---|
+| `team_a.png`, `team_b.png` | heat map of the 10 outfield players of the team together |
+| `team_a_players.png`, `team_b_players.png` | one small heat map per player, from the own goal to the attack |
+| `zones.png` | share of the time per zone, both teams side by side |
+| `zones.csv` | one row per track: team, position, seconds on the pitch, share of the 9 zones (%) |
+| `player_<id>.png` | only on request: heat map and zone shares of one player |
+
+### Result (120 s clip, 22 tracks)
+
+Share of the time of the outfield players per zone (%), as the team sees it:
+
+| Team A (attacks left) | left | centre | right | sum |
+|---|---|---|---|---|
+| defence | 0.1 | 19.5 | 26.9 | 46.5 |
+| middle | 4.3 | 20.6 | 22.5 | 47.4 |
+| attack | 1.3 | 4.6 | 0.0 | 5.9 |
+
+| Team B (attacks right) | left | centre | right | sum |
+|---|---|---|---|---|
+| defence | 0.5 | 7.5 | 1.5 | 9.5 |
+| middle | 32.8 | 23.3 | 3.8 | 59.9 |
+| attack | 20.6 | 9.5 | 0.5 | 30.6 |
+
+- In these two minutes the play is in Team A's half and on the far side of
+  the pitch: 73 % (Team A) and 81 % (Team B) of the outfield positions lie in
+  the far half. Team A's right is Team B's left, and both hold the largest
+  shares.
+- Team B spends 31 % of the time in its attacking third, Team A 6 %.
+- Both goalkeepers are in their own `defence centre` zone for 100 % of the
+  time.
+- The darkest cell of a team map holds 1.35 s (Team A) and 1.51 s (Team B)
+  of player time.
+
+### Checks
+
+- **Zones against a second computation:** the 22 x 9 shares were computed
+  again with plain comparisons of `x_m`, `y_m` against the zone borders; all
+  198 values agree, and every row of `zones.csv` adds up to 100 %.
+- **Time is kept:** the heat grid of all players holds 2628 of 2632
+  player-seconds; the rest is blurred over the edge of the grid. The largest
+  loss for one player is 1.0 %.
+- **Orientation:** the full backs and wide midfielders lie on their own side
+  or in the centre, never on the opposite side (for example track 13, RB of
+  Team A, 94 % right; track 22, LB of Team B, 89 % left). The darkest cell of
+  goalkeeper 21 lies in the right goal area at mid-width.
+
+### Limits
+
+- **Two minutes are a path, not a habit.** A heat map of a whole half shows
+  where a player usually is; here it shows where the play went in this clip.
+  The figures must be read that way.
+- The positions keep the error of the calibration (median 1.36 m, larger on
+  the far side). A zone border is a sharp line and the positions are not:
+  a player near a border can be counted on either side.
+- The zones are equal parts of the pitch, not tactical areas.
+- All values are approximate.

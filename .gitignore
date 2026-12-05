@@ -48,3 +48,7 @@ outputs/movement/*/*
 !outputs/movement/*/speed_summary.csv
 !outputs/movement/*/speed_param_test.md
 !outputs/movement/*/speed_metric.png
+# Heat maps and pitch zones: a few small figures and the zone table are
+# versioned; the figure of a single player is made on request and stays out.
+!outputs/heatmaps/
+outputs/heatmaps/player_*.png

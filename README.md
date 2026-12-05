@@ -43,6 +43,8 @@ Run from the project root:
    from step 5; `"tracking"` → the tracker video in the run folder).
 7. `python src/viewer.py`: plays the clip in a window; a click on a player
    (video or minimap) shows that player's speed and distance so far.
+8. `python src/heatmap.py`: heat maps of both teams and of every player and
+   the share of the time in 3 x 3 pitch zones, writes `outputs/heatmaps/`.
 
 Steps 2–3 only matter for the tracker comparison; the current output needs
 steps 1 (ROI outline), 4, 5 and 6.
