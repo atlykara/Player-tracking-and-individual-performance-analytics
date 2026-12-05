@@ -1532,8 +1532,7 @@ built on the metric positions of `movement.csv`; nothing is measured again.
 ### Command
 
 ```
-python src/heatmap.py        all figures and zones.csv
-python src/heatmap.py 13     only the large figure of track 13
+python src/heatmap.py
 ```
 
 It needs `outputs/movement/118575_gt/movement.csv` and, for the teams, the
@@ -1577,7 +1576,7 @@ same two files as the minimap (`id_map.csv`, the dataset metadata).
 | `team_a_players.png`, `team_b_players.png` | one small heat map per player, from the own goal to the attack |
 | `zones.png` | share of the time per zone, both teams side by side |
 | `zones.csv` | one row per track: team, position, seconds on the pitch, share of the 9 zones (%) |
-| `player_<id>.png` | only on request: heat map and zone shares of one player |
+| `team_a/player_<id>.png`, `team_b/player_<id>.png` | one large figure per player (11 per team): heat map and zone shares |
 
 ### Result (120 s clip, 22 tracks)
 

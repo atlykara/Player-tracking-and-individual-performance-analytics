@@ -15,13 +15,15 @@ of the clip, so a row counts 1 / fps seconds.
   on the pitch that a player spent in it.
 
     python src/heatmap.py        all figures and zones.csv in OUT_DIR
-    python src/heatmap.py 13     only the large figure of track 13
+
+OUT_DIR holds the figures of both teams together and zones.csv; the figures
+of one team are in its own folder (team_a, team_b), with one large figure
+per player (player_<track id>.png).
 
 Nothing is computed again here: the positions are those of movement.py and
 keep its error (see the validation report). All values are approximate.
 """
 
-import sys
 from pathlib import Path
 
 import matplotlib
@@ -314,7 +316,7 @@ def save_player_figure(track_id, table, teams, directions, zones, row_seconds, c
 
 
 def main():
-    """Write the heat maps and the zone table; with a track ID as argument only that player's figure."""
+    """Write the heat maps and the zone table: both teams in OUT_DIR, every player in the folder of the team."""
     table, teams, row_seconds = load_positions()
     if len(teams) < table["track_id"].nunique():
         raise FileNotFoundError("Every track needs a team: run python src/movement.py validate first (id_map.csv)")
@@ -325,19 +327,17 @@ def main():
     out_dir = Path(OUT_DIR)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    if len(sys.argv) > 1:                                   # one player only
-        track_id = int(sys.argv[1])
-        if track_id not in teams:
-            raise ValueError(f"No track {track_id}; tracks: {sorted(teams)}")
-        path = out_dir / f"player_{track_id}.png"
-        save_player_figure(track_id, table, teams, directions, zones, row_seconds, config, path)
-        print(f"Saved to         : {path}")
-        return
-
     for side in SIDES:
         name = TEAM_NAMES[side].lower().replace(" ", "_")   # "Team A" -> team_a
         save_team_figure(table, teams, side, directions[side], row_seconds, config, out_dir / f"{name}.png")
         save_players_figure(table, teams, side, directions[side], row_seconds, config, out_dir / f"{name}_players.png")
+        team_dir = out_dir / name                           # one large figure per player of the team
+        team_dir.mkdir(exist_ok=True)
+        tracks = sorted(t for t, (s, _, _) in teams.items() if s == side)
+        for track_id in tracks:
+            save_player_figure(track_id, table, teams, directions, zones, row_seconds, config,
+                               team_dir / f"player_{track_id}.png")
+        print(f"{TEAM_NAMES[side] + ' players':<17}: {len(tracks)} figures in {team_dir}")
     save_zones_figure(zones, directions, config, out_dir / "zones.png")
     zones.round(1).to_csv(out_dir / "zones.csv", index=False)
 
@@ -349,7 +349,8 @@ def main():
         i, j = np.unravel_index(share.argmax(), share.shape)
         print(f"{TEAM_NAMES[side] + ' zones':<17}: most time in {ALONG_NAMES[i]} {ACROSS_NAMES[j]} ({share[i, j]:.0f} %); "
               f"defence / middle / attack = " + " / ".join(f"{v:.0f}" for v in share.sum(axis=1)) + " %")
-    print(f"Outputs in       : {OUT_DIR} (team and player heat maps, zones.png, zones.csv; all values approximate)")
+    print(f"Outputs in       : {OUT_DIR} (team heat maps, zones.png, zones.csv, one folder per team with its "
+          f"players; all values approximate)")
 
 
 if __name__ == "__main__":
